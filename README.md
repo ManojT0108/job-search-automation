@@ -205,6 +205,27 @@ This project is meant to be forked and made your own. You don't have to use ever
 
 The easiest way to customize is to open the project in an AI coding assistant like [Claude Code](https://claude.ai/code), [Antigravity](https://antigravity.ai), or any CLI-based coding tool — describe what you want changed in plain English and let it handle the code changes for you.
 
+### Job Search Keywords
+
+Edit `tools/linkedin_scraper.py` to change what jobs are scraped. At the top of the file you'll find:
+
+```python
+ROLES = [
+    "Software Engineer",
+    "Backend Engineer",
+    "Backend Developer",
+    "Software Developer",
+    "Full Stack Engineer",
+    "Data Engineer",
+]
+
+ENTRY_MODIFIERS = ["entry level", "new grad", "junior"]
+```
+
+Change `ROLES` to the job titles you're targeting and `ENTRY_MODIFIERS` to your experience level. The scraper searches LinkedIn for every combination of role + modifier (e.g., "entry level Software Engineer", "junior Data Engineer").
+
+You can also change the location (default: `"United States"`) and time filter (default: `r86400` = last 24 hours) in the same file.
+
 ### Prompts
 
 The prompts in `backend/prompts.py` are written for my resume and job search — you should change them to fit yours. Edit:
