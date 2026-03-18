@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "n8n-mcp": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "supergateway",
+        "--streamableHttp",
+        "http://localhost:5678/mcp-server/http",
+        "--header",
+        "authorization:Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJjMzYwOWRlYy05Mjg5LTQyYjAtYjM0MC01MTJhODU2ZjI0MzciLCJpc3MiOiJuOG4iLCJhdWQiOiJtY3Atc2VydmVyLWFwaSIsImp0aSI6IjViMzAxZDNhLTg1MDQtNDliOS04YWY0LTQ3M2U2NzQ0NWNiOSIsImlhdCI6MTc3MzE3ODYyN30.XY1sVaJ5ofPbwW8uG9fdgsNdWksyogYR_La7aB1iIg0"
+      ]
+    }
+  }
+}

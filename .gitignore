@@ -1,0 +1,34 @@
+# Secrets & credentials
+.env
+credentials.json
+
+# Data (runtime)
+data/jobs.db
+data/*.log
+
+# Personal resume (use data/sample_resume.tex as template)
+data/base_resume.txt
+data/resume_template.tex
+data/test_resume.tex
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+venv/
+.venv/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Claude Code
+.claude/
