@@ -339,7 +339,11 @@ export default function PipelineStatus() {
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {runs.map((run) => (
+            {runs.filter((run) => {
+              // Hide empty batch checks that found nothing
+              if (run.run_type === 'batch_check' && run.phase_detail?.pending_batches === 0 && !run.phase_detail?.logged) return false
+              return true
+            }).map((run) => (
               <RunRow key={run.run_id} run={run} allRuns={runs} />
             ))}
           </div>

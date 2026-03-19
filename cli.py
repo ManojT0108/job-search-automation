@@ -323,16 +323,25 @@ def _collect_jobs(time_filter: str, dry_run: bool) -> None:
 
         if qualifying_jobs:
             print(f"\n--- Submitting batch: {len(qualifying_jobs)} jobs for resume tailoring ---")
-            try:
-                batch_id = submit_batch(qualifying_jobs, base_resume)
-                save_batch(batch_id, qualifying_jobs)
-                detail["batch_id"] = batch_id
-                update_pipeline_phase(run_id, "batch_submitted", detail)
-                print(f"Batch submitted: {batch_id}")
-                print(f"Results will be collected by the batch checker (runs every 30 min)")
-            except Exception as exc:
-                logger.error("Batch submission failed: %s", exc)
-                print(f"Batch submission failed: {exc}")
+            batch_submitted = False
+            for attempt in range(1, 4):
+                try:
+                    batch_id = submit_batch(qualifying_jobs, base_resume)
+                    save_batch(batch_id, qualifying_jobs)
+                    detail["batch_id"] = batch_id
+                    update_pipeline_phase(run_id, "batch_submitted", detail)
+                    print(f"Batch submitted: {batch_id}")
+                    print(f"Results will be collected by the batch checker (runs every 30 min)")
+                    batch_submitted = True
+                    break
+                except Exception as exc:
+                    logger.error("Batch submission failed (attempt %d/3): %s", attempt, exc)
+                    print(f"Batch submission failed (attempt {attempt}/3): {exc}")
+                    if attempt < 3:
+                        print(f"Retrying in 10s...")
+                        _time.sleep(10)
+            if not batch_submitted:
+                print("Batch submission failed after 3 attempts")
                 for job in qualifying_jobs:
                     update_status(job["job_id"], "batch_failed", f"submit: {exc}", job["match_score"])
         else:
@@ -353,7 +362,10 @@ def _collect_jobs(time_filter: str, dry_run: bool) -> None:
 def _retry_new_jobs() -> None:
     """Retry jobs stuck at 'new' status from failed/interrupted runs."""
     from tools.linkedin_scraper import fetch_job_description, pre_gpt_filter
-    from tools.job_db import _get_conn, update_status, save_batch
+    from tools.job_db import (
+        _get_conn, update_status, save_batch, stats,
+        create_pipeline_run, update_pipeline_phase, finish_pipeline_run,
+    )
     from tools.resume_parser import load_resume
     from graph.nodes import get_llm, _parse_json_response
     from backend.prompts import ANALYZE_JD_PROMPT, SCORE_RESUME_PROMPT
@@ -372,6 +384,10 @@ def _retry_new_jobs() -> None:
     jobs = [{"job_id": r[0], "title": r[1], "company": r[2], "url": r[3]} for r in rows]
     print(f"Found {len(jobs)} jobs stuck at 'new' status — retrying")
 
+    run_id = create_pipeline_run("collect")
+    detail = {"new_jobs": len(jobs)}
+    update_pipeline_phase(run_id, "scoring", detail)
+
     base_resume = load_resume()
     llm = get_llm()
     threshold = int(os.getenv("MIN_MATCH_SCORE", "60"))
@@ -380,100 +396,125 @@ def _retry_new_jobs() -> None:
     skipped = 0
     scored = 0
 
-    for i, job in enumerate(jobs, 1):
-        print(f"\n[{i}/{len(jobs)}] {job['title']} @ {job['company']}")
+    try:
+        for i, job in enumerate(jobs, 1):
+            print(f"\n[{i}/{len(jobs)}] {job['title']} @ {job['company']}")
 
-        jd_result = fetch_job_description(job["job_id"], delay=5.0 if i > 1 else 0, job_url=job["url"])
-        if jd_result["bad_page"] or jd_result["jd_len"] == 0:
-            print(f"  Skipped: bad page or empty JD")
-            update_status(job["job_id"], "skipped", "bad_page")
-            skipped += 1
-            continue
+            detail.update({"scoring_progress": i, "scoring_total": len(jobs),
+                           "scored": scored, "skipped": skipped, "qualifying": len(qualifying_jobs)})
+            update_pipeline_phase(run_id, "scoring", detail)
 
-        passes, reasons = pre_gpt_filter(jd_result["jd_text"], job["title"])
-        if not passes:
-            print(f"  Skipped: {', '.join(reasons)}")
-            update_status(job["job_id"], "skipped", "; ".join(reasons))
-            skipped += 1
-            continue
+            jd_result = fetch_job_description(job["job_id"], delay=5.0 if i > 1 else 0, job_url=job["url"])
+            if jd_result["bad_page"] or jd_result["jd_len"] == 0:
+                print(f"  Skipped: bad page or empty JD")
+                update_status(job["job_id"], "skipped", "bad_page")
+                skipped += 1
+                continue
 
-        try:
-            prompt = ANALYZE_JD_PROMPT.format(jd_text=jd_result["jd_text"])
-            response = _llm_invoke_with_retry(llm, prompt)
-            jd_parsed = _parse_json_response(response.content)
-        except Exception as exc:
-            print(f"  Error analyzing JD: {exc}")
-            update_status(job["job_id"], "error", f"analyze: {exc}")
-            continue
+            passes, reasons = pre_gpt_filter(jd_result["jd_text"], job["title"])
+            if not passes:
+                print(f"  Skipped: {', '.join(reasons)}")
+                update_status(job["job_id"], "skipped", "; ".join(reasons))
+                skipped += 1
+                continue
 
-        company_name = job.get("company", "") or jd_parsed.get("company_name", "")
-        job_title = job.get("title", "") or jd_parsed.get("job_title", "")
-
-        try:
-            prompt = SCORE_RESUME_PROMPT.format(
-                resume=base_resume,
-                jd_parsed=json.dumps(jd_parsed, indent=2),
-            )
-            response = _llm_invoke_with_retry(llm, prompt)
-            score_result = _parse_json_response(response.content)
-        except Exception as exc:
-            print(f"  Error scoring: {exc}")
-            update_status(job["job_id"], "error", f"score: {exc}")
-            continue
-
-        score = int(score_result.get("match_score", 0))
-        scored += 1
-        print(f"  Score: {score}/100", end="")
-
-        if score < threshold:
-            print(f" -> below threshold ({threshold})")
             try:
-                from tools.sheets import SheetsManager
-                sheets = SheetsManager()
-                row_id = sheets.log_job({
-                    "company": company_name,
-                    "role": job_title,
-                    "jd_url": job["url"],
-                    "match_score": score,
-                    "matched_skills": score_result.get("matched_skills", []),
-                    "missing_skills": score_result.get("missing_skills", []),
-                    "tailored_resume": "",
-                })
-                print(f" -> logged to sheets (row {row_id})")
+                prompt = ANALYZE_JD_PROMPT.format(jd_text=jd_result["jd_text"])
+                response = _llm_invoke_with_retry(llm, prompt)
+                jd_parsed = _parse_json_response(response.content)
             except Exception as exc:
-                print(f" -> sheets error: {exc}")
-            update_status(job["job_id"], "processed", match_score=score)
-            continue
+                print(f"  Error analyzing JD: {exc}")
+                update_status(job["job_id"], "error", f"analyze: {exc}")
+                continue
 
-        print(f" -> qualifies for tailoring (>= {threshold})")
-        qualifying_jobs.append({
-            "job_id": job["job_id"],
-            "job_title": job_title,
-            "company_name": company_name,
-            "jd_url": job["url"],
-            "jd_parsed": jd_parsed,
-            "match_score": score,
-            "matched_skills": score_result.get("matched_skills", []),
-            "missing_skills": score_result.get("missing_skills", []),
-            "gap_analysis": score_result.get("gap_analysis", []),
-        })
+            company_name = job.get("company", "") or jd_parsed.get("company_name", "")
+            job_title = job.get("title", "") or jd_parsed.get("job_title", "")
 
-    if qualifying_jobs:
-        print(f"\n--- Submitting batch: {len(qualifying_jobs)} jobs for resume tailoring ---")
-        try:
-            batch_id = submit_batch(qualifying_jobs, base_resume)
-            save_batch(batch_id, qualifying_jobs)
-            print(f"Batch submitted: {batch_id}")
-            print(f"Results will be collected by the batch checker (runs every 30 min)")
-        except Exception as exc:
-            logger.error("Batch submission failed: %s", exc)
-            print(f"Batch submission failed: {exc}")
-            for job in qualifying_jobs:
-                update_status(job["job_id"], "batch_failed", f"submit: {exc}", job["match_score"])
-    else:
-        print("\nNo jobs qualified for tailoring.")
+            try:
+                prompt = SCORE_RESUME_PROMPT.format(
+                    resume=base_resume,
+                    jd_parsed=json.dumps(jd_parsed, indent=2),
+                )
+                response = _llm_invoke_with_retry(llm, prompt)
+                score_result = _parse_json_response(response.content)
+            except Exception as exc:
+                print(f"  Error scoring: {exc}")
+                update_status(job["job_id"], "error", f"score: {exc}")
+                continue
 
-    print(f"\nDone: {scored} scored, {skipped} skipped, {len(qualifying_jobs)} batched out of {len(jobs)} retried jobs")
+            score = int(score_result.get("match_score", 0))
+            scored += 1
+            print(f"  Score: {score}/100", end="")
+
+            if score < threshold:
+                print(f" -> below threshold ({threshold})")
+                try:
+                    from tools.sheets import SheetsManager
+                    sheets = SheetsManager()
+                    row_id = sheets.log_job({
+                        "company": company_name,
+                        "role": job_title,
+                        "jd_url": job["url"],
+                        "match_score": score,
+                        "matched_skills": score_result.get("matched_skills", []),
+                        "missing_skills": score_result.get("missing_skills", []),
+                        "tailored_resume": "",
+                    })
+                    print(f" -> logged to sheets (row {row_id})")
+                except Exception as exc:
+                    print(f" -> sheets error: {exc}")
+                update_status(job["job_id"], "processed", match_score=score)
+                continue
+
+            print(f" -> qualifies for tailoring (>= {threshold})")
+            qualifying_jobs.append({
+                "job_id": job["job_id"],
+                "job_title": job_title,
+                "company_name": company_name,
+                "jd_url": job["url"],
+                "jd_parsed": jd_parsed,
+                "match_score": score,
+                "matched_skills": score_result.get("matched_skills", []),
+                "missing_skills": score_result.get("missing_skills", []),
+                "gap_analysis": score_result.get("gap_analysis", []),
+            })
+
+        detail.update({"scored": scored, "skipped": skipped, "qualifying": len(qualifying_jobs)})
+
+        if qualifying_jobs:
+            print(f"\n--- Submitting batch: {len(qualifying_jobs)} jobs for resume tailoring ---")
+            batch_submitted = False
+            for attempt in range(1, 4):
+                try:
+                    batch_id = submit_batch(qualifying_jobs, base_resume)
+                    save_batch(batch_id, qualifying_jobs)
+                    detail["batch_id"] = batch_id
+                    update_pipeline_phase(run_id, "batch_submitted", detail)
+                    print(f"Batch submitted: {batch_id}")
+                    print(f"Results will be collected by the batch checker (runs every 30 min)")
+                    batch_submitted = True
+                    break
+                except Exception as exc:
+                    logger.error("Batch submission failed (attempt %d/3): %s", attempt, exc)
+                    print(f"Batch submission failed (attempt {attempt}/3): {exc}")
+                    if attempt < 3:
+                        print(f"Retrying in 10s...")
+                        _time.sleep(10)
+            if not batch_submitted:
+                print("Batch submission failed after 3 attempts")
+                for job in qualifying_jobs:
+                    update_status(job["job_id"], "batch_failed", f"submit: {exc}", job["match_score"])
+        else:
+            print("\nNo jobs qualified for tailoring.")
+            update_pipeline_phase(run_id, "completed", detail)
+
+        finish_pipeline_run(run_id, "completed")
+        print(f"\nDone: {scored} scored, {skipped} skipped, {len(qualifying_jobs)} batched out of {len(jobs)} retried jobs")
+
+    except Exception as exc:
+        logger.exception("Retry run failed")
+        finish_pipeline_run(run_id, "failed", str(exc))
+        raise
 
 
 def _check_batches() -> None:
