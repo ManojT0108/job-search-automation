@@ -2,7 +2,7 @@
 # Check pending Anthropic batches and collect results — runs every 30 min via launchd
 # Update the paths below to match your setup:
 PROJECT_DIR="$HOME/Documents/job-search-automation"
-PYTHON="python"  # or full path like /opt/anaconda3/bin/python, /usr/local/bin/python3, etc.
+PYTHON="/opt/anaconda3/bin/python"  # update to your python path (use 'which python' to find it)
 
 cd "$PROJECT_DIR"
 $PYTHON cli.py --check-batches >> data/batch_check.log 2>&1
